@@ -132,7 +132,7 @@ document.getElementById('btnConnect').addEventListener('click', async () => {
     }
     log('プリンターの選択画面を開きます。X6h-78A7 を選んでください');
     device = await navigator.bluetooth.requestDevice({
-      filters: [{ services: [SERVICE] }],
+      filters: [{ namePrefix: 'X6h' }],
       optionalServices: [SERVICE]
     });
     log('選択: ' + (device.name || device.id));
