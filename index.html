@@ -1,0 +1,187 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>X6h テスト印刷</title>
+<style>
+  body { font-family: sans-serif; margin: 16px; color: #222; }
+  h1 { font-size: 20px; }
+  button { font-size: 18px; font-weight: bold; padding: 14px 20px; margin: 6px 4px;
+           border: 2px solid #333; border-radius: 12px; background: #fff; }
+  button:disabled { opacity: .4; }
+  #log { white-space: pre-wrap; font-size: 13px; background: #f4f4f4; border: 1px solid #ccc;
+         border-radius: 8px; padding: 10px; min-height: 160px; margin-top: 12px; }
+  canvas { border: 1px solid #999; max-width: 100%; }
+  .row { margin: 10px 0; }
+</style>
+</head>
+<body>
+<h1>X6h テスト印刷</h1>
+<p>プリンター: X6h-78A7（電源を入れて、Tiny Print側の接続は切ってください）</p>
+<div class="row">
+  <button id="btnConnect">1. プリンターに接続</button>
+  <button id="btnPrint" disabled>2. テスト印刷</button>
+</div>
+<p>印刷イメージ（幅384ドット）:</p>
+<canvas id="cv" width="384" height="176"></canvas>
+<div id="log"></div>
+
+<script>
+const SERVICE = '0000ae30-0000-1000-8000-00805f9b34fb';
+const CHAR_WRITE = '0000ae01-0000-1000-8000-00805f9b34fb';
+const CHAR_READ  = '0000ae02-0000-1000-8000-00805f9b34fb';
+
+const logEl = document.getElementById('log');
+function log(msg) {
+  const t = new Date().toLocaleTimeString('ja-JP');
+  logEl.textContent += '[' + t + '] ' + msg + '\n';
+  logEl.scrollTop = logEl.scrollHeight;
+}
+
+// ---- CRC8 (poly 0x07, init 0x00) over payload only ----
+function crc8(data) {
+  let crc = 0;
+  for (let i = 0; i < data.length; i++) {
+    crc ^= data[i];
+    for (let b = 0; b < 8; b++) {
+      crc = (crc & 0x80) ? ((crc << 1) ^ 0x07) & 0xFF : (crc << 1) & 0xFF;
+    }
+  }
+  return crc;
+}
+
+function packet(cmd, payload) {
+  const out = new Uint8Array(6 + payload.length + 2);
+  out[0] = 0x51; out[1] = 0x78;
+  out[2] = cmd;  out[3] = 0x00;
+  out[4] = payload.length & 0xFF;
+  out[5] = (payload.length >> 8) & 0xFF;
+  out.set(payload, 6);
+  out[6 + payload.length] = crc8(payload);
+  out[7 + payload.length] = 0xFF;
+  return out;
+}
+
+// ---- Draw the test image: 384 wide, white bg, black text/graphics ----
+const cv = document.getElementById('cv');
+(function draw() {
+  const ctx = cv.getContext('2d');
+  ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, cv.width, cv.height);
+  ctx.fillStyle = '#000';
+  ctx.font = 'bold 44px sans-serif';
+  ctx.fillText('テスト印刷', 16, 54);
+  ctx.font = 'bold 30px sans-serif';
+  ctx.fillText('ストックン X6h', 16, 100);
+  ctx.font = '24px sans-serif';
+  ctx.fillText('2026-12-16 にほんご テスト', 16, 138);
+  // frame + checker block on the right side as a graphic check
+  ctx.strokeStyle = '#000'; ctx.lineWidth = 3;
+  ctx.strokeRect(300, 16, 68, 68);
+  for (let y = 0; y < 4; y++) for (let x = 0; x < 4; x++) {
+    if ((x + y) % 2 === 0) ctx.fillRect(304 + x * 16, 20 + y * 16, 16, 16);
+  }
+})();
+
+// Convert canvas to 1-bit rows: 48 bytes per row, leftmost pixel = LSB, black = 1.
+// First row forced white per protocol notes.
+function canvasToRows() {
+  const ctx = cv.getContext('2d');
+  const img = ctx.getImageData(0, 0, cv.width, cv.height).data;
+  const rows = [];
+  for (let y = 0; y < cv.height; y++) {
+    const row = new Uint8Array(48);
+    if (y > 0) {
+      for (let x = 0; x < 384; x++) {
+        const i = (y * 384 + x) * 4;
+        const gray = (img[i] + img[i + 1] + img[i + 2]) / 3;
+        if (gray < 128) row[x >> 3] |= (1 << (x & 7));
+      }
+    }
+    rows.push(row);
+  }
+  return rows;
+}
+
+let device = null, writeChar = null;
+let bufferFull = false;
+const resumeWaiters = [];
+function waitResume() {
+  if (!bufferFull) return Promise.resolve();
+  return new Promise(r => resumeWaiters.push(r));
+}
+function onNotify(ev) {
+  const v = new Uint8Array(ev.target.value.buffer);
+  // status notification: 51 78 AE 00 len lo/hi ... payload[0]: 0x10=full(stop), 0x00=resume
+  if (v.length >= 7 && v[0] === 0x51 && v[1] === 0x78 && v[2] === 0xAE) {
+    const state = v[6];
+    if (state === 0x10) { bufferFull = true; log('プリンターのバッファが一杯です。送信を止めて待ちます'); }
+    if (state === 0x00 && bufferFull) {
+      bufferFull = false; log('送信を再開します');
+      while (resumeWaiters.length) resumeWaiters.shift()();
+    }
+  }
+}
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+document.getElementById('btnConnect').addEventListener('click', async () => {
+  try {
+    if (!navigator.bluetooth) {
+      log('このブラウザはWeb Bluetoothに対応していません。Bluefyで開いてください。');
+      return;
+    }
+    log('プリンターの選択画面を開きます。X6h-78A7 を選んでください');
+    device = await navigator.bluetooth.requestDevice({
+      filters: [{ services: [SERVICE] }],
+      optionalServices: [SERVICE]
+    });
+    log('選択: ' + (device.name || device.id));
+    const server = await device.gatt.connect();
+    log('GATT接続 OK');
+    const service = await server.getPrimaryService(SERVICE);
+    log('印刷サービス 取得 OK');
+    writeChar = await service.getCharacteristic(CHAR_WRITE);
+    log('書き込み先 取得 OK');
+    try {
+      const readChar = await service.getCharacteristic(CHAR_READ);
+      await readChar.startNotifications();
+      readChar.addEventListener('characteristicvaluechanged', onNotify);
+      log('状態通知 ON');
+    } catch (e) {
+      log('状態通知は使えませんでした（そのまま続行します）: ' + e.message);
+    }
+    document.getElementById('btnPrint').disabled = false;
+    log('準備完了。「2. テスト印刷」を押してください');
+  } catch (e) {
+    log('接続で止まりました: ' + e.message);
+  }
+});
+
+document.getElementById('btnPrint').addEventListener('click', async () => {
+  if (!writeChar) { log('先に接続してください'); return; }
+  try {
+    const send = async (cmd, payload, label) => {
+      await waitResume();
+      await writeChar.writeValueWithoutResponse(packet(cmd, payload));
+      if (label) log(label);
+    };
+    // energy (density) mid, print type, quality
+    await send(0xAF, new Uint8Array([0x40]), null);
+    await send(0xBE, new Uint8Array([0x00]), null);
+    await send(0xA4, new Uint8Array([0x32]), null);
+    const rows = canvasToRows();
+    log('画像 ' + rows.length + ' 行を送信します');
+    for (let i = 0; i < rows.length; i++) {
+      await send(0xA2, rows[i], null);
+      if (i % 20 === 19) { log((i + 1) + ' 行目まで送信'); await sleep(10); }
+    }
+    // feed paper ~40 lines
+    await send(0xA1, new Uint8Array([40, 0]), null);
+    log('送信完了。紙が出てきたら成功です');
+  } catch (e) {
+    log('印刷で止まりました: ' + e.message);
+  }
+});
+</script>
+</body>
+</html>
