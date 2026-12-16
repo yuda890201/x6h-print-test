@@ -173,7 +173,9 @@ document.getElementById('btnPrint').addEventListener('click', async () => {
     log('画像 ' + rows.length + ' 行を送信します');
     for (let i = 0; i < rows.length; i++) {
       await send(0xA2, rows[i], null);
-      if (i % 20 === 19) { log((i + 1) + ' 行目まで送信'); await sleep(10); }
+      // Pace the stream: the printer's buffer overflows if lines arrive too fast.
+      if (i % 3 === 2) await sleep(50);
+      if (i % 30 === 29) log((i + 1) + ' 行目まで送信');
     }
     // feed paper ~40 lines
     await send(0xA1, new Uint8Array([40, 0]), null);
